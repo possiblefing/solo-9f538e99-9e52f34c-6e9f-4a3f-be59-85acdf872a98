@@ -1,0 +1,15 @@
+services:
+  i2c-recovery:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: i2c-recovery:latest
+    container_name: i2c-recovery
+    ports:
+      - "8080:8080"
+    environment:
+      # iverilog  = run the real RTL under Icarus Verilog (default in image)
+      # reference = use the Python cycle-accurate reference simulator
+      I2C_SIM_BACKEND: iverilog
+      PORT: "8080"
+    restart: unless-stopped

@@ -1,0 +1,25 @@
+# sda_init scl_init release_pulse stretch
+# sticky behaviour: failure then success then failure then success
+0 1 -1 0
+0 1 2 0
+0 1 -1 0
+0 1 1 0
+# repeated fast-path requests
+1 1 0 0
+1 1 0 0
+# release on every pulse position 1..9
+0 1 1 0
+0 1 2 0
+0 1 3 0
+0 1 4 0
+0 1 5 0
+0 1 6 0
+0 1 7 0
+0 1 8 0
+0 1 9 0
+# stretching combined with late SDA release
+0 1 9 20
+0 1 1 30
+# initially SCL low with stretch then release
+0 0 3 6
+0 0 1 0

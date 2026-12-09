@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+*.out
+*.vcd
+*.log
+tmp/
