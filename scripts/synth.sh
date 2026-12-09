@@ -26,9 +26,14 @@ yosys -q -l "$LOG" -p "
 " 2>&1 | tee "$WORK/console.txt"
 
 # Yosys 'check -assert' already aborts on latch/loop issues; additionally
-# grep the log so a silent latch cell would still fail this script.
-if grep -Eqi 'latch|\\$_DLATCH|ADLATCH|ALATCH' "$LOG"; then
-    echo "SYNTH-FAIL: latch inferred" >&2
+# grep the log for actual inferred latch cells/primitives. The bare word
+# "latch" is deliberately NOT matched: every run prints the
+# "Executing PROC_DLATCH pass (convert process syncs to latches)" banner even
+# when the design is entirely flip-flop based (the stat table above contains
+# only $_SDFF* cells).
+if grep -Eq '\$_DLATCH|\$dlatch|ADLATCH|ALATCH|DLATCH_[PN][_0-9]' "$LOG"; then
+    echo "SYNTH-FAIL: latch cell inferred" >&2
+    grep -nE '\$_DLATCH|\$dlatch|ADLATCH|ALATCH|DLATCH_[PN][_0-9]' "$LOG" | head -20 >&2
     exit 1
 fi
 

@@ -16,8 +16,9 @@
 //                                the master releases it on the FIRST pulse;
 //                                -1 = hold SCL low forever (timeout test)
 //
-// Scenarios are read from a text file (one integer triple per line), path
-// given with +scen=<file>. A trace line is printed every clock:
+// Scenarios are read from a text file (one integer quadruple per line;
+// '#' comment and blank lines are skipped), path given with +scen=<file>.
+// A trace line is printed every clock:
 //   TRACE t scl sda scl_lo sda_lo req valid ok allow state pulse timer level
 // plus REQ / DONE markers. The HTTP server parses these lines.
 //
@@ -74,6 +75,8 @@ module tb_i2c_recovery;
     integer scl_active;          // first SCL-low seen after request
     integer stretch_cnt;
     integer latency;
+    integer req_edge_t;       // t at the posedge that actually samples req
+    integer valid_beats;      // result_valid high beats in this scenario
     reg     scl_hold_started;
     integer errors;
     integer expect_ok;
@@ -84,6 +87,8 @@ module tb_i2c_recovery;
     integer fd;
     integer r;
     reg [8*256-1:0] scen_file;
+    reg [8*256-1:0] linebuf;
+    reg [7:0]       ch;
 
     //--------------------------------------------------------------------------
     i2c_recovery #(
@@ -118,16 +123,22 @@ module tb_i2c_recovery;
             $finish(2);
         end
         n_scen = 0;
-        begin : read_loop
-            forever begin
-                r = $fscanf(fd, "%d %d %d %d\n",
-                            scen_sda_init[n_scen],
-                            scen_scl_init[n_scen],
-                            scen_release[n_scen],
-                            scen_stretch[n_scen]);
-                if (r != 4) disable read_loop;
-                else n_scen = n_scen + 1;
-                if (n_scen == MAX_SCEN) disable read_loop;
+        // Line-based reader so '#' comment lines and blank lines in the
+        // shipped tests/scenarios_*.txt files are skipped instead of
+        // aborting the read (the HTTP server writes clean quadruples).
+        while (!$feof(fd) && (n_scen < MAX_SCEN)) begin
+            r = $fgets(linebuf, fd);
+            if (r != 0) begin
+                r = $sscanf(linebuf, " %c", ch);
+                if ((r == 1) && (ch != "#")) begin
+                    r = $sscanf(linebuf, "%d %d %d %d",
+                                scen_sda_init[n_scen],
+                                scen_scl_init[n_scen],
+                                scen_release[n_scen],
+                                scen_stretch[n_scen]);
+                    if (r == 4)
+                        n_scen = n_scen + 1;
+                end
             end
         end
         $fclose(fd);
@@ -173,6 +184,8 @@ module tb_i2c_recovery;
             high_run      = 0;
             scl_active    = 0;
             stretch_cnt   = 0;
+            req_edge_t    = 0;
+            valid_beats   = 0;
             scl_hold_started = 1'b0;
             got_result    = 0;
             // physically expected outcome (mirror expected_success in ref_sim)
@@ -261,22 +274,32 @@ module tb_i2c_recovery;
     always @(posedge clk) begin
         t = t + 1;
         if (rst_n) begin
+            // The DUT samples req at exactly one posedge (the pulse is driven
+            // #1 after the preceding edge and removed #1 after this one).
+            if (req && (cur >= 0) && (req_edge_t == 0))
+                req_edge_t = t;
+
             // edge bookkeeping (scl_active is managed inside the phase
             // checker below so the initial idle-high segment is excluded)
             if (!prev_scl && scl_i) scl_rise_seen = scl_rise_seen + 1;
 
             if (cur >= 0) begin
-                // STOP: SCL rising while SDA is high
-                if (!prev_scl && scl_i && sda_i)
+                // True I2C STOP: SDA rises (0->1) while SCL stays high on both
+                // adjacent samples. This is the edge the recovery module must
+                // generate; an SCL rise with SDA already high is NOT a STOP.
+                if (!prev_sda && sda_i && prev_scl && scl_i)
                     stop_seen = stop_seen + 1;
                 // START forbidden: SDA falling while SCL is high, once the
-                // recovery FSM has actually entered a pulse/STOP state.
+                // recovery FSM has actually entered a pulse/terminal state.
                 // (The initial SDA pull happens while SCL is being driven low
                 // and is not a START.)
                 if (prev_sda && !sda_i && scl_i &&
                     (dut.state != dut.S_IDLE) &&
                     (dut.state != dut.S_FAST_OK))
                     start_seen = start_seen + 1;
+
+                if (result_valid)
+                    valid_beats = valid_beats + 1;
             end
 
             // SCL wire phase-length checks. Only recovery pulses
@@ -318,14 +341,15 @@ module tb_i2c_recovery;
 
             if (result_valid && cur >= 0 && !got_result) begin
                 got_result = 1;
-                // active recovery clocks exclude the request beat (DUT IDLE)
-                latency = t - req_time - 1;
+                // Latency is counted from the posedge that sampled req to the
+                // posedge where the one-beat result is visible.
+                latency = t - req_edge_t;
                 $display("DONE n=%0d t=%0d latency=%0d ok=%b allow=%b stop=%0d start=%0d rises=%0d",
                          cur, t, latency, result_ok, allow_read,
                          stop_seen, start_seen, scl_rise_seen);
-                if (latency > TIMEOUT) begin
-                    $display("CHECK-FAIL scenario %0d: latency %0d > %0d",
-                             cur, latency, TIMEOUT);
+                if ((req_edge_t == 0) || (latency > TIMEOUT)) begin
+                    $display("CHECK-FAIL scenario %0d: latency %0d > %0d (req_edge_t=%0d)",
+                             cur, latency, TIMEOUT, req_edge_t);
                     errors = errors + 1;
                 end
                 if (result_ok != (expect_ok != 0)) begin
@@ -333,12 +357,24 @@ module tb_i2c_recovery;
                              cur, result_ok, expect_ok);
                     errors = errors + 1;
                 end
+                if (valid_beats != 1) begin
+                    $display("CHECK-FAIL scenario %0d: result_valid beats=%0d expected 1",
+                             cur, valid_beats);
+                    errors = errors + 1;
+                end
                 if (result_ok) begin
-                    // fast path (bus already free, no pulse) has no STOP edge
-                    if (!scl_active && (stop_seen == 0)) begin
-                        // expected fast-path success
-                    end else if (stop_seen < 1) begin
-                        $display("CHECK-FAIL scenario %0d: success without STOP", cur);
+                    // Fast path (bus already free, no pulse) has no STOP;
+                    // every pulse-driven success must show exactly one true
+                    // STOP edge (SDA rising while SCL high) in the waveform.
+                    if (!scl_active) begin
+                        if (stop_seen != 0) begin
+                            $display("CHECK-FAIL scenario %0d: fast path with %0d STOP",
+                                     cur, stop_seen);
+                            errors = errors + 1;
+                        end
+                    end else if (stop_seen != 1) begin
+                        $display("CHECK-FAIL scenario %0d: success stop=%0d expected 1",
+                                 cur, stop_seen);
                         errors = errors + 1;
                     end
                     if (!allow_read) begin
@@ -354,17 +390,24 @@ module tb_i2c_recovery;
                         $display("CHECK-FAIL scenario %0d: failure but lines still driven", cur);
                         errors = errors + 1;
                     end
+                    if (stop_seen != 0) begin
+                        $display("CHECK-FAIL scenario %0d: failure with %0d STOP",
+                                 cur, stop_seen);
+                        errors = errors + 1;
+                    end
                 end
                 if (start_seen != 0) begin
                     $display("CHECK-FAIL scenario %0d: START generated", cur);
                     errors = errors + 1;
                 end
-                // give-up without stretching must issue exactly MAX_PULSES
-                // pulses; stretched runs may show additional wire edges
-                if (!result_ok && (scen_stretch[cur] == 0) &&
-                    (scl_rise_seen != MAX_PULSES + 1)) begin
+                // Clean give-up (SCL high at request, no stretching, SDA
+                // never released) issues exactly MAX_PULSES pulse rises.
+                if (!result_ok && (scen_scl_init[cur] == 1) &&
+                    (scen_stretch[cur] == 0) &&
+                    (scen_release[cur] == -1) &&
+                    (scl_rise_seen != MAX_PULSES)) begin
                     $display("CHECK-FAIL scenario %0d: failure rises=%0d expected=%0d",
-                             cur, scl_rise_seen, MAX_PULSES + 1);
+                             cur, scl_rise_seen, MAX_PULSES);
                     errors = errors + 1;
                 end
             end

@@ -34,19 +34,32 @@ Dockerfile / docker-compose.yml
 
 ## 恢复时序（满足题面约束）
 
-- 请求时若两线均为高：**快速放行**，当拍即允许读数。
-- 否则最多发 **9 个恢复脉冲**。每个脉冲在线上的低、高电平都**至少 4 拍**，按实际
-  线与电平计时，因此正确处理从机时钟拉伸（clock stretching）。
-- 每个高相位先释放 SDA 两拍做采样窗，判断从机是否仍占用 SDA。一旦检测到 SDA 释放：
-  先把 SCL 拉低、SDA 释放为高，再让 SCL 在 SDA 为高时上升，构成 **STOP**。
-  该 STOP 上升沿在 9 组脉冲之外**另计**。
-- 恢复期间**绝不产生 START**：SDA 仅在 SCL 为低时改变，释放后保持为高。
-- 第 9 个脉冲后 SDA 仍被拉低则**失败**：释放两线，`allow_read` 保持 0，直到后续某次
-  恢复成功。
-- 硬超时保证**请求后 128 拍内必返回一次结果**；超时按失败处理并释放两线。
+- 请求时若两线均为高：**快速放行**（`S_FAST_OK`，2 拍内返回一拍成功），不发任何脉冲、不产生 STOP。
+- 否则进入脉冲序列。每个补发脉冲都按**实际线与电平**计时，线上低、高电平各**至少 4 拍**，
+  从机时钟拉伸期间计数冻结，因此正确处理 SCL 被从机拉低的情况：
+  - `S_LOW`：本模块同时拉低 SCL/SDA，SCL 线低满 4 拍；
+  - `S_HIGH_HOLD`：释放 SCL、仍驱动 SDA 为低，SCL 线高满 4 拍（拉伸等待不计入）；
+  - `S_HIGH_SAMPLE`：SCL 保持高电平时释放 SDA 采样。若 SDA 变高，则
+    **SDA 从低变高且 SCL 始终为高的边沿就是 STOP**——由本模块在该窗口直接生成，
+    每次成功恢复在逐拍波形上恰好有 1 个真 STOP；若从机仍拉着 SDA，则继续下一个脉冲。
+- 恢复期间**绝不产生 START**：SDA 仅在 SCL 为低的 `S_LOW` 阶段被拉低，或在 SCL 已稳定
+  高电平 ≥4 拍后的采样窗口释放；SDA 从不在 SCL 高时出现高→低。
+- 最多 **9 个恢复脉冲**；第 9 个脉冲采样后 SDA 仍被拉低则**失败**：进入 `S_DONE_FAIL`
+  返回一拍失败，释放两线，`allow_read` 保持 0，直到后续某次恢复成功（含两线均高的快速路径）。
+- 硬超时保证**请求后 128 拍内必有且仅有一拍结果**：`timer` 在请求沿装载 1，当前计数值到达
+  127 的那个时钟沿按失败处理并直接回到 `S_IDLE`，`result_valid` 仅高 1 拍，两线开漏驱动全部
+  释放。SCL 一直被拉低（`scl_stretch_cycles=-1`）时即走此路径。
+- 关键边界场景 `sda_initial_released=1, scl_initial_released=0`（SDA 已释放、SCL 起初被
+  从机拉低）下，`scl_stretch_cycles=104` 约在第 112 拍、`=116` 约在第 124 拍返回成功，
+  均在 128 拍内完成真 STOP 并置位 `allow_read`（参考/RTL 两个后端的延迟与计数一致）。
 
-FSM：`IDLE → FAST_OK`（快速路径）或 `IDLE → LOW → HIGH_SAMPLE → HIGH_HOLD → …
-→ STOP_SETUP → STOP_HIGH → DONE_OK / DONE_FAIL`。
+FSM：`IDLE → FAST_OK`（快速路径）或 `IDLE → LOW → HIGH_HOLD → HIGH_SAMPLE →
+DONE_OK`；采样失败时 `HIGH_SAMPLE → LOW`（`pulse_cnt` 加 1），脉冲用尽则
+`HIGH_SAMPLE → DONE_FAIL`；超时任意活动状态 → `IDLE`（一拍失败）。
+
+`results[].stop_edges` 在两个后端中都按同一协议定义从**各自的逐拍 TRACE 波形**实时统计：
+相邻两拍 `SDA 0→1` 且两拍 `SCL` 均为高，才计为一个 STOP（旧实现把“SCL 上升时 SDA 已高”
+误计为 STOP，已修复）。`scripts/audit` 式的独立波形复核可直接用 TRACE 行重算该计数。
 
 ## 场景四元组
 
@@ -112,6 +125,24 @@ curl -s -X POST http://localhost:8080/simulate \
 从机拉低、握手与 `allow_read`；`results` 给出每次恢复的成功/失败、延迟、STOP/START
 边沿计数；`summary.errors` 为自检断言失败数。字段支持简写别名（`sda_init`、
 `scl_init`、`release`、`stretch`）。
+
+台架复现题面的采样板复位演练（SDA 已释放、SCL 起初被从机拉低）：
+
+```bash
+curl -s -X POST http://localhost:8080/simulate \
+  -H 'Content-Type: application/json' \
+  -d '{"scenarios":[
+    {"sda_initial_released":1,"scl_initial_released":0,
+     "sda_release_pulse":0,"scl_stretch_cycles":104},
+    {"sda_initial_released":1,"scl_initial_released":0,
+     "sda_release_pulse":0,"scl_stretch_cycles":116}
+  ]}'
+```
+
+两种后端下均返回 `ok=true`、`latency<=128`、`stop_edges=1`（与 `trace` 中唯一的
+SDA 高跳变沿一致）、`allow_read=true`、`summary.errors=0`；把 `scl_stretch_cycles`
+改为 `-1` 则在 128 拍返回唯一一拍 `ok=false`、`stop_edges=0`、`allow_read=false`。
+回归文件 `tests/scenarios_recovery_128.txt` 固化了这组边界与粘滞序列。
 
 后端选择：镜像内默认 `I2C_SIM_BACKEND=iverilog`（真实 RTL）；设为 `reference` 可切换
 到 Python 逐拍模型。可用 `scripts/http_test.py` 做端到端契约校验。

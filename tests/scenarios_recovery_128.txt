@@ -1,0 +1,19 @@
+# sda_initial_released scl_initial_released sda_release_pulse scl_stretch_cycles
+# Regression for the sampled-board reset bench reported via POST /simulate:
+# SDA is already released and SCL is initially held low by the slave.
+# A 104-cycle and a 116-cycle finite stretch must both finish a real STOP
+# (SDA low->high while SCL stays high) and report success within 128 clocks.
+1 0 0 104
+1 0 0 116
+# SCL held low forever: exactly one failure result at the 128 deadline,
+# open-drain drives released, reads kept disabled.
+1 0 0 -1
+0 1 -1 -1
+0 0 -1 -1
+# Sticky gating across one simulation: permanent failure first (allow_read=0),
+# then the two finite-stretch recoveries succeed and re-enable reads, and the
+# both-lines-high fast path still releases immediately.
+0 0 -1 -1
+1 0 0 104
+1 0 0 116
+1 1 0 0
